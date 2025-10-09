@@ -105,7 +105,8 @@ def train_texture_compression(
     model = LatentTextureCompressor(
         network_config,
         hr_resolution=hr_resolution,
-        lr_resolution=lr_resolution
+        lr_resolution=lr_resolution,
+        image_size=(H, W)
     ).to(device)
 
     print(f"Model parameters: {model.count_parameters():,}")

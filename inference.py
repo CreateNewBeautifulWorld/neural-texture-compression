@@ -73,15 +73,27 @@ def decompress_texture(
     hr_resolution = data.get('hr_resolution', (128, 128))
     lr_resolution = data.get('lr_resolution', (16, 16))
 
+    # Get image size (for position encoding)
+    image_size = data.get('image_size', None)
+    if image_size is None and 'metadata' in data and 'resolution' in data['metadata']:
+        # Fallback: use resolution from metadata
+        image_size = tuple(data['metadata']['resolution'])
+    if image_size is None:
+        # Final fallback
+        image_size = (2048, 2048)
+        print(f"Warning: image_size not found in model, using default {image_size}")
+
     print(f"Network config: {network_config}")
     print(f"HR latent resolution: {hr_resolution}, features: {network_config.hr_features}")
     print(f"LR latent resolution: {lr_resolution}, features: {network_config.lr_features}")
+    print(f"Image size: {image_size}")
 
     # Create model
     model = LatentTextureCompressor(
         network_config,
         hr_resolution=hr_resolution,
-        lr_resolution=lr_resolution
+        lr_resolution=lr_resolution,
+        image_size=image_size
     ).to(device)
 
     # Load weights

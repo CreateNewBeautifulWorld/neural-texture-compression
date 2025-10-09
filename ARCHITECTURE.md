@@ -101,6 +101,30 @@ Uses triangle wave functions instead of sinusoidal encoding for better texture r
 triangle_wave(x, scale) = abs(frac(x / scale) * 4 - 2) - 1
 ```
 
+**⚠️ Critical: Input Range**
+
+**NVIDIA uses pixel coordinates, NOT UV [0,1]**:
+
+```python
+# ❌ Wrong (UV space - produces monotonic function)
+u = uv[..., 0]  # [0, 1]
+encoded = triangle_wave(u, scale=2)
+
+# ✅ Correct (Pixel space - produces periodic wave)
+x_pixel = uv[..., 0] * image_width  # [0, W-1]
+encoded = triangle_wave(x_pixel, scale=2)
+```
+
+**Why pixel space?**
+- For 2048×2048 image with scale=2:
+  - UV space: frac(u/2) ∈ [0, 0.5] → single monotonic line
+  - Pixel space: frac(x/2) ∈ [0, 1024] → 1024 complete cycles!
+
+**Scale meanings (pixel space)**:
+- scale=2: 2×2 pixel blocks (high frequency)
+- scale=4: 4×4 pixel blocks (medium frequency)
+- scale=8: 8×8 pixel blocks (low frequency)
+
 **Implementation**:
 - 3 scales: [8, 4, 2]
 - Each scale produces 4 features: [u, v, u_shift, v_shift]
@@ -111,6 +135,12 @@ triangle_wave(x, scale) = abs(frac(x / scale) * 4 - 2) - 1
 - 2 effective dimensions (mipmap level)
 - 2 padding dimensions
 - Total: 4 dimensions
+
+**positionScale** (for multi-resolution):
+```python
+positionScale = pow(2.0, mipLevel - neuralLod * 2)
+input_x = x_pixel * positionScale
+```
 
 **Final PE Dimensions**: 12 (triangle wave) + 4 (LOD) = 16
 

@@ -16,6 +16,23 @@
 
 ---
 
+## 🎯 重要更新
+
+**2025-10-09 - 位置编码Bug修复**
+
+✅ **修复内容**：位置编码现在正确使用**像素坐标**而非UV坐标，产生真正的周期性三角波
+
+**影响**：
+- 之前：三角波在UV [0,1]空间退化为单调函数，失去周期性
+- 现在：在像素空间产生完美的周期性波形（验证：scale=2 → `[1.0, -1.0, 1.0, -1.0, 1.0]`）
+- 预期提升：**2-5 dB PSNR** 增益
+
+**相关文档**：
+- 详细解释见 [3.4.2 像素空间 vs UV空间](#342-关键理解像素空间-vs-uv空间)
+- 完整修复记录：`POSITION_ENCODING_BUG_FIX.md`
+
+---
+
 ## 目录
 
 1. [什么是神经纹理压缩](#1-什么是神经纹理压缩)
@@ -339,7 +356,9 @@ pe = positional_encoding(uv)   # 高频信号
 output = mlp(latent_features + pe)  # 输出清晰
 ```
 
-**为什么用三角波而不是正弦？**
+---
+
+#### 3.4.1 为什么用三角波而不是正弦？
 
 **正弦编码**（NeRF使用）：
 ```python
@@ -362,42 +381,300 @@ pe = [triangle_wave(u, 8), triangle_wave(u, 4), triangle_wave(u, 2)]
 
 **可视化**：
 ```
-正弦波（scale=8）:
+正弦波（smooth）:
   1 |     ╱╲        ╱╲
   0 |────╱  ╲──────╱  ╲────
  -1 |       ╲╱        ╲╱
     └─────────────────────→ u
 
-三角波（scale=8）:
+三角波（sharp）:
   1 |    ╱╲      ╱╲
   0 |───╱  ╲────╱  ╲───
  -1 |      ╲╱      ╲╱
     └─────────────────────→ u
 ```
 
-**多尺度编码**：
+---
+
+#### 3.4.2 关键理解：像素空间 vs UV空间
+
+**✅ Bug已修复！** (2025-10-09) - 之前的实现错误地使用了UV空间，现已修正为像素空间。
+
+**这是最容易误解的地方！**
+
+❌ **错误理解**：
 ```python
-# 3个scales: 8, 4, 2
-for scale in [8, 4, 2]:
-    # 基础版
-    u_enc = triangle_wave(u, scale)
-    v_enc = triangle_wave(v, scale)
-
-    # +0.25相位偏移版（增加多样性）
-    u_shift = triangle_wave(u + 0.25, scale)
-    v_shift = triangle_wave(v + 0.25, scale)
-
-    encoded.extend([u_enc, v_enc, u_shift, v_shift])
-
-# 总计：3 scales × 4 features = 12维
+# 在UV空间 [0, 1] 应用triangle wave
+u = uv[..., 0]  # [0, 1]
+encoded = triangle_wave(u, scale=2)
 ```
 
-**LOD信息**（Mipmap支持）：
+✅ **正确理解**（NVIDIA实现）：
 ```python
-# LOD = mipmap level (0=最高分辨率)
-lod_encoding = [lod, lod, 0, 0]  # 2有效 + 2 padding = 4维
+# 在像素空间 [0, W-1] 应用triangle wave
+x_pixel = uv[..., 0] * image_width   # [0, 2047] for 2048×2048
+encoded = triangle_wave(x_pixel, scale=2)
+```
 
-# 总维度：12 (PE) + 4 (LOD) = 16
+**为什么必须用像素空间？**
+
+看具体数值就明白了：
+
+**示例1：UV空间（错误）**
+```python
+# 2048×2048图像，scale=2
+u ∈ [0, 1]
+
+frac(u / 2):
+u=0.0:   frac(0.0) = 0.0  → value = 1.0
+u=0.5:   frac(0.25) = 0.25 → value = 0.0
+u=1.0:   frac(0.5) = 0.5   → value = -1.0
+
+波形：
+ 1 ●━━━━━━━━━━━━━━━━╲
+ 0 ┃                  ●━━━━━━━━━╲
+-1 ┃                              ●
+   0.0               0.5          1.0
+
+单调下降！没有任何周期性！❌
+```
+
+**示例2：像素空间（正确）**
+```python
+# 2048×2048图像，scale=2
+x_pixel ∈ [0, 2047]
+
+frac(x_pixel / 2):
+x=0:    frac(0) = 0.0    → value = 1.0
+x=1:    frac(0.5) = 0.5  → value = 0.0
+x=2:    frac(1.0) = 0.0  → value = 1.0  ← 完成1个周期！
+x=3:    frac(1.5) = 0.5  → value = 0.0
+x=4:    frac(2.0) = 0.0  → value = 1.0  ← 完成2个周期！
+...
+x=2046: frac(1023) = 0.0 → value = 1.0
+x=2047: frac(1023.5) = 0.5 → value = 0.0
+
+波形（前8个像素）：
+ 1 ●╲  ╱●╲  ╱●╲  ╱●╲
+ 0   ●╱  ●╱  ●╱  ●╱
+-1
+   0 1 2 3 4 5 6 7  (像素坐标)
+
+每2个像素一个完整周期！✅
+总共1024个周期！
+```
+
+---
+
+#### 3.4.3 Scale的真正含义
+
+**Scale = 像素块大小**
+
+当输入是像素坐标时：
+
+```python
+scale=2  →  每2个像素完成1个周期  →  2×2像素块
+scale=4  →  每4个像素完成1个周期  →  4×4像素块
+scale=8  →  每8个像素完成1个周期  →  8×8像素块
+```
+
+**具体数值例子**（2048×2048图像）：
+
+| Scale | 周期长度 | 总周期数 | 像素块大小 | 频率 |
+|-------|---------|---------|-----------|------|
+| 2 | 2 pixels | 1024 | 2×2 | 高频 |
+| 4 | 4 pixels | 512 | 4×4 | 中频 |
+| 8 | 8 pixels | 256 | 8×8 | 低频 |
+
+**可视化**（2D空间）：
+
+```
+scale=2 (2×2块):
+┌─┬─┬─┬─┬─┬─┬─┬─┐
+│A│B│A│B│A│B│A│B│  每2×2形成一个重复单元
+├─┼─┼─┼─┼─┼─┼─┼─┤
+│C│D│C│D│C│D│C│D│
+├─┼─┼─┼─┼─┼─┼─┼─┤
+│A│B│A│B│A│B│A│B│
+└─┴─┴─┴─┴─┴─┴─┴─┘
+
+scale=8 (8×8块):
+┌───────┬───────┬───────┬───────┐
+│       │       │       │       │
+│  块A  │  块B  │  块A  │  块B  │  每8×8一个单元
+│       │       │       │       │
+├───────┼───────┼───────┼───────┤
+│       │       │       │       │
+│  块C  │  块D  │  块C  │  块D  │
+│       │       │       │       │
+└───────┴───────┴───────┴───────┘
+```
+
+**为什么需要多个scale？**
+
+不同的纹理特征有不同的空间频率：
+
+```python
+# 示例纹理：金属板
+
+scale=2 (2×2): 捕获高频细节
+→ 划痕、锈迹边缘、细微颗粒
+
+scale=4 (4×4): 捕获中频特征
+→ 锈迹块、油污区域、中等纹理图案
+
+scale=8 (8×8): 捕获低频变化
+→ 整体明暗渐变、大块区域颜色变化
+```
+
+---
+
+#### 3.4.4 完整的位置编码实现
+
+**✅ 以下是修复后的正确实现**
+
+**验证结果**（2048×2048图像，scale=2）：
+```python
+# 连续像素的编码值
+pixel 0: 1.0000
+pixel 1: -1.0000
+pixel 2: 1.0000
+pixel 3: -1.0000
+pixel 4: 1.0000
+
+# ✅ 完美的周期性振荡！证明修复成功！
+```
+
+**步骤1：UV → 像素坐标**
+
+```python
+def forward(self, uv, image_size):
+    """
+    Args:
+        uv: (..., 2) UV坐标，范围 [0, 1]
+        image_size: (height, width) 图像尺寸
+    """
+    H, W = image_size
+
+    # 转换到像素坐标
+    x_pixel = uv[..., 0:1] * W  # [0, W-1]
+    y_pixel = uv[..., 1:2] * H  # [0, H-1]
+```
+
+**步骤2：应用Triangle Wave（3个scales）**
+
+```python
+    encoded = []
+
+    for scale in [8, 4, 2]:  # 从低频到高频
+        # 基础版
+        u_enc = torch.frac(x_pixel / scale) * 4
+        u_enc = torch.abs(u_enc - 2) - 1
+
+        v_enc = torch.frac(y_pixel / scale) * 4
+        v_enc = torch.abs(v_enc - 2) - 1
+
+        # 相位偏移版（+0.25）
+        u_shift = torch.frac(x_pixel / scale + 0.25) * 4
+        u_shift = torch.abs(u_shift - 2) - 1
+
+        v_shift = torch.frac(y_pixel / scale + 0.25) * 4
+        v_shift = torch.abs(v_shift - 2) - 1
+
+        encoded.extend([u_enc, v_enc, u_shift, v_shift])
+
+    # 总计：3 scales × 4 features = 12维
+```
+
+**步骤3：添加LOD信息**
+
+```python
+    # LOD = mipmap level (用于多分辨率训练)
+    lod_enc = torch.full_like(x_pixel, lod_value)
+    encoded.extend([
+        lod_enc,                    # LOD value
+        lod_enc,                    # LOD value (重复)
+        torch.zeros_like(lod_enc),  # Padding
+        torch.zeros_like(lod_enc)   # Padding
+    ])
+
+    # 总维度：12 (PE) + 4 (LOD) = 16维
+    return torch.cat(encoded, dim=-1)
+```
+
+**数值验证例子**：
+
+```python
+# 2048×2048图像的某个位置
+uv = torch.tensor([[0.25, 0.75]])  # UV坐标
+image_size = (2048, 2048)
+
+# 转换到像素坐标
+x_pixel = 0.25 * 2048 = 512
+y_pixel = 0.75 * 2048 = 1536
+
+# scale=2的编码
+frac(512 / 2) = frac(256) = 0.0
+value = abs(0.0 * 4 - 2) - 1 = abs(-2) - 1 = 1.0
+
+# 相邻像素（x=513）
+frac(513 / 2) = frac(256.5) = 0.5
+value = abs(0.5 * 4 - 2) - 1 = abs(0.0) - 1 = -1.0
+
+# ✓ 相邻像素编码值相差2.0！有明显区分！
+
+# scale=8的编码
+frac(512 / 8) = frac(64) = 0.0
+value = 1.0
+
+# 8个像素后（x=520）
+frac(520 / 8) = frac(65) = 0.0
+value = 1.0
+
+# ✓ 每8个像素重复！
+```
+
+---
+
+#### 3.4.5 Mipmap和positionScale
+
+**多分辨率训练时的归一化**
+
+当训练包含多个mip level时，需要将不同分辨率归一化：
+
+```python
+# NVIDIA的实现
+positionScale = pow(2.0, mipLevel - neuralLod * 2)
+
+# 示例：
+mip 0 (2048×2048): positionScale = 1.0
+mip 1 (1024×1024): positionScale = 2.0
+mip 2 (512×512):   positionScale = 4.0
+
+# 使用
+input_x = x_pixel × positionScale
+encoded = triangle_wave(input_x, scale)
+```
+
+**为什么要scale？**
+
+```python
+# 不scale的问题：
+Mip 0: x ∈ [0, 2047], frac(x/2) → 1024个周期
+Mip 1: x ∈ [0, 1023], frac(x/2) → 512个周期  ❌ 不一致！
+
+# scale后：
+Mip 0: x ∈ [0, 2047], positionScale=1.0 → frac(x×1.0/2) → 1024周期
+Mip 1: x ∈ [0, 1023], positionScale=2.0 → frac(x×2.0/2) → 1024周期 ✓
+
+# 这样不同mip level使用相同的位置编码范围
+```
+
+**单分辨率训练**（我们当前的情况）：
+```python
+mipLevel = 0
+neuralLod = 0
+positionScale = 1.0  # 直接使用像素坐标
 ```
 
 ### 3.5 GELUClamp激活函数

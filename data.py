@@ -173,6 +173,7 @@ def save_compressed_texture(model, path, metadata=None):
         'config': model.config.__dict__,
         'hr_resolution': model.hr_resolution,
         'lr_resolution': model.lr_resolution,
+        'image_size': model.image_size,  # Save image dimensions
         'compression_info': model.get_compression_info()
     }
 

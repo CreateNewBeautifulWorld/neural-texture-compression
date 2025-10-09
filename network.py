@@ -39,58 +39,67 @@ class PositionalEncoding(nn.Module):
         # Total: 3×4 + 4 = 16 dims
         self.scales = [8, 4, 2]  # Only 3 scales (matching NV)
 
-    def forward(self, uv, lod=None):
+    def forward(self, uv, image_size, lod=None, position_scale=1.0):
         """
         Args:
             uv: (..., 2) - UV coordinates in [0, 1]
+            image_size: (height, width) - Image dimensions
             lod: (..., 1) or scalar - LOD level (mipmap level), default 0
+            position_scale: float - Position scaling factor for mipmap (default 1.0)
 
         Returns:
             encoded: (..., 16) - triangle wave positional encoding + LOD
         """
         encoded = []
 
-        # Extract U and V
-        u = uv[..., 0:1]  # (..., 1)
-        v = uv[..., 1:2]  # (..., 1)
+        # Extract image dimensions
+        H, W = image_size
+
+        # Convert UV [0, 1] to pixel coordinates [0, W-1] and [0, H-1]
+        x_pixel = uv[..., 0:1] * W  # (..., 1)
+        y_pixel = uv[..., 1:2] * H  # (..., 1)
+
+        # Apply position scale (for mipmap multi-resolution training)
+        x = x_pixel * position_scale
+        y = y_pixel * position_scale
 
         # Triangle wave encoding for 3 scales (8, 4, 2)
         for scale in self.scales:
             iscale = 1.0 / scale
 
-            # Triangle wave encoding for U (base)
-            # Formula: abs(frac(u * iscale) * 4 - 2) - 1
-            u_enc = torch.frac(u * iscale) * 4
-            u_enc = torch.abs(u_enc - 2) - 1
+            # Triangle wave encoding for X (base)
+            # Formula: abs(frac(x * iscale) * 4 - 2) - 1
+            x_enc = torch.frac(x * iscale) * 4
+            x_enc = torch.abs(x_enc - 2) - 1
 
-            # Triangle wave encoding for V (base)
-            v_enc = torch.frac(v * iscale) * 4
-            v_enc = torch.abs(v_enc - 2) - 1
+            # Triangle wave encoding for Y (base)
+            y_enc = torch.frac(y * iscale) * 4
+            y_enc = torch.abs(y_enc - 2) - 1
 
-            # Triangle wave encoding for U (shifted by 0.25)
-            u_enc_shift = torch.frac(u * iscale + 0.25) * 4
-            u_enc_shift = torch.abs(u_enc_shift - 2) - 1
+            # Triangle wave encoding for X (shifted by 0.25)
+            x_enc_shift = torch.frac(x * iscale + 0.25) * 4
+            x_enc_shift = torch.abs(x_enc_shift - 2) - 1
 
-            # Triangle wave encoding for V (shifted by 0.25)
-            v_enc_shift = torch.frac(v * iscale + 0.25) * 4
-            v_enc_shift = torch.abs(v_enc_shift - 2) - 1
+            # Triangle wave encoding for Y (shifted by 0.25)
+            y_enc_shift = torch.frac(y * iscale + 0.25) * 4
+            y_enc_shift = torch.abs(y_enc_shift - 2) - 1
 
             # Append 4 features for this scale
-            encoded.extend([u_enc, v_enc, u_enc_shift, v_enc_shift])
+            encoded.extend([x_enc, y_enc, x_enc_shift, y_enc_shift])
 
         # Add LOD information (matching NV: 2 effective dims + 2 padding)
         if lod is None:
             # Default: LOD = 0 (highest resolution, single-resolution training)
-            lod = torch.zeros_like(u)
+            lod = torch.zeros_like(x_pixel)
         elif not isinstance(lod, torch.Tensor):
             # Convert scalar to tensor
-            lod = torch.full_like(u, float(lod))
+            lod = torch.full_like(x_pixel, float(lod))
         elif lod.dim() == 0:
             # Scalar tensor
-            lod = lod.expand_as(u)
+            lod = lod.expand_as(x_pixel)
 
         # LOD encoding: (lod, lod, 0, 0) - 2 effective + 2 padding
-        lod_enc = lod if lod.shape == u.shape else lod.expand_as(u)
+        lod_enc = lod if lod.shape == x_pixel.shape else lod.expand_as(x_pixel)
         encoded.extend([
             lod_enc,                    # LOD value
             lod_enc,                    # LOD value (repeated)
@@ -285,12 +294,14 @@ class LatentTextureCompressor(nn.Module):
         self,
         config: NetworkConfig,
         hr_resolution=(128, 128),  # High-res latent grid resolution
-        lr_resolution=(16, 16)     # Low-res latent grid resolution (smaller)
+        lr_resolution=(16, 16),    # Low-res latent grid resolution (smaller)
+        image_size=(2048, 2048)    # Image dimensions (H, W)
     ):
         super().__init__()
         self.config = config
         self.hr_resolution = hr_resolution
         self.lr_resolution = lr_resolution
+        self.image_size = image_size
 
         # High-res latent grid (texture-specific features)
         self.hr_latents = nn.Parameter(
@@ -314,13 +325,14 @@ class LatentTextureCompressor(nn.Module):
         # MLP decoder
         self.decoder = TextureDecoder(config)
 
-    def forward(self, uv_coords, lod=None):
+    def forward(self, uv_coords, lod=None, position_scale=1.0):
         """
         Compress and decompress texture at given UV coordinates.
 
         Args:
             uv_coords: Tensor of shape (B, H, W, 2) or (B, N, 2) in range [0, 1]
             lod: LOD level for mipmap training (None/scalar/tensor)
+            position_scale: float - Position scaling factor for mipmap (default 1.0)
 
         Returns:
             Reconstructed texture values: (B, H, W, output_channels) or (B, N, output_channels)
@@ -442,7 +454,12 @@ class LatentTextureCompressor(nn.Module):
 
         # 3. Add positional encoding (if enabled)
         if self.pos_encoder is not None:
-            pos_enc = self.pos_encoder(uv_coords, lod=lod)  # (B, H, W, 16) - triangle wave encoding + LOD
+            pos_enc = self.pos_encoder(
+                uv_coords,
+                image_size=self.image_size,
+                lod=lod,
+                position_scale=position_scale
+            )  # (B, H, W, 16) - triangle wave encoding + LOD
             features.append(pos_enc)
 
         # Concatenate all features: HR + LR + PE
